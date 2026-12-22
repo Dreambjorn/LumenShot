@@ -11,6 +11,31 @@ std::wstring ini_string(const wchar_t* key,const std::wstring& fallback) {
                                                DWORD(buffer.size()),config_path().c_str());
     buffer.resize(length);return buffer;
 }
+// Windows keeps an INI file's encoding, and without a UTF-16 mark it replaces characters outside the ANSI code page.
+void keep_settings_unicode(const std::filesystem::path& path) {
+    std::string bytes;
+    {
+        std::ifstream input(path,std::ios::binary);
+        if(input) bytes.assign(std::istreambuf_iterator<char>(input),{});
+        else if(std::filesystem::exists(path)) return;
+    }
+    if(bytes.size()>=2 && bytes[0]=='\xff' && bytes[1]=='\xfe') return;
+    std::wstring contents(1,L'\xfeff');
+    if(!bytes.empty()) {
+        const int length=MultiByteToWideChar(CP_ACP,0,bytes.data(),int(bytes.size()),nullptr,0);
+        if(length<=0) return;
+        contents.resize(std::size_t(length)+1);
+        MultiByteToWideChar(CP_ACP,0,bytes.data(),int(bytes.size()),contents.data()+1,length);
+    }
+    auto temporary=path;temporary+=L".tmp";
+    {
+        std::ofstream output(temporary,std::ios::binary|std::ios::trunc);
+        output.write(reinterpret_cast<const char*>(contents.data()),std::streamsize(contents.size()*sizeof(wchar_t)));
+        output.close();
+        if(!output) {DeleteFileW(temporary.c_str());return;}
+    }
+    if(!MoveFileExW(temporary.c_str(),path.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH)) DeleteFileW(temporary.c_str());
+}
 }
 Settings load_settings() {
     Settings settings;
@@ -58,6 +83,7 @@ Settings load_settings() {
     return settings;
 }
 void save_settings(const Settings& settings) {
+    keep_settings_unicode(config_path());
     const auto write=[&](const wchar_t* key,const std::wstring& value){
         if (!WritePrivateProfileStringW(L"Screenshot",key,value.c_str(),config_path().c_str()))
             throw std::runtime_error("Cannot save settings beside the application. Move it to a writable folder.");

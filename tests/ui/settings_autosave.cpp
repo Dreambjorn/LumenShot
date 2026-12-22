@@ -104,6 +104,18 @@ int wmain(int argc,wchar_t** argv) try {
         require(WritePrivateProfileStringW(L"Screenshot",preference,nullptr,config_path().c_str())!=FALSE,"Cannot remove owned selector preference");
     }
     require(!load_settings().show_magnifier && !load_settings().window_snapping,"Missing selector preferences did not restore disabled defaults");
+    {
+        std::ofstream(config_path(),std::ios::binary|std::ios::trunc)<<"[Screenshot]\r\nSharpness=35\r\nOwnedKey=kept\r\n";
+        auto unicode=load_settings();unicode.folder=L"C:\\Owned \u8a66\u9a13 \u017bubr";save_settings(unicode);save_settings(unicode);
+        const auto restored=load_settings();wchar_t kept[16]{};
+        GetPrivateProfileStringW(L"Screenshot",L"OwnedKey",L"",kept,16,config_path().c_str());
+        require(restored.folder==unicode.folder,"Saving settings replaced Unicode folder characters");
+        require(restored.sharpness==35 && std::wstring(kept)==L"kept","Converting settings to Unicode lost existing values");
+        require(!std::filesystem::exists(config_path().wstring()+L".tmp"),"Converting settings left a temporary file");
+        std::filesystem::remove(config_path());save_settings(unicode);
+        require(load_settings().folder==unicode.folder,"New settings replaced Unicode folder characters");
+        std::filesystem::remove(config_path());
+    }
     require(!Settings{}.annotate_hdr && !load_settings().annotate_hdr,"HDR drawings must require an explicit choice");
     for(const wchar_t* invalid:{L"-1",L"2",L"nan"}) {
         require(WritePrivateProfileStringW(L"Screenshot",L"AnnotateHdr",invalid,config_path().c_str()),"Cannot seed invalid HDR annotation preference");
