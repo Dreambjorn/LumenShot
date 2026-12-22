@@ -461,6 +461,30 @@ void drive_tooltips(POINT vertical,POINT horizontal,bool edge,const std::filesys
     SetWindowLongPtrW(window,GWLP_WNDPROC,previous);
     if(probe.failure)std::rethrow_exception(probe.failure);
 }
+void drive_copy(bool selected) {
+    HWND target=nullptr;
+    for(int i=0;i<500 && !target;++i) {
+        target=FindWindowW(L"LumenShotRegionSelector",nullptr);
+        if(target) {DWORD pid=0;GetWindowThreadProcessId(target,&pid);if(pid!=GetCurrentProcessId()) target=nullptr;}
+        if(!target) Sleep(10);
+    }
+    if(!target) throw std::runtime_error("Owned copy selector did not open.");
+    struct Close {HWND window;~Close(){if(IsWindowVisible(window)) PostMessageW(window,WM_CLOSE,0,0);}} close{target};
+    const auto copy=[&]{SendMessageW(target,WM_HOTKEY,3,MAKELPARAM(MOD_CONTROL,'C'));};
+    const auto drag=[&](POINT from,POINT to) {
+        SendMessageW(target,WM_LBUTTONDOWN,MK_LBUTTON,MAKELPARAM(from.x,from.y));
+        SendMessageW(target,WM_MOUSEMOVE,MK_LBUTTON,MAKELPARAM(to.x,to.y));
+        SendMessageW(target,WM_LBUTTONUP,0,MAKELPARAM(to.x,to.y));
+    };
+    if(selected) {drag({700,500},{700,500});drag({40,40},{41,41});}
+    else {
+        SendMessageW(target,WM_MOUSEMOVE,0,MAKELPARAM(300,300));const auto before=selector_window_image(target);
+        copy();require(IsWindowVisible(target),"Copying without a selection closed the capture");
+        require(selector_window_image(target).bgra!=before.bgra,"Copying without a selection gave no feedback");
+        drag({200,200},{400,300});
+    }
+    copy();
+}
 int wmain(int argc,wchar_t** argv) try {
     if(argc!=2) throw std::runtime_error("Specify a synthetic evidence directory.");
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -603,6 +627,19 @@ int wmain(int argc,wchar_t** argv) try {
         Image annotated=crop_image(preview,selected.rect);
         annotate(annotated,selected.marks,{selected.rect.left,selected.rect.top});
         save_image(directory/L"annotated-selection.png",annotated);
+    }
+    for(bool selected_first:{false,true}) {
+        RegionSelector selector(preview);std::exception_ptr failure;
+        if(selected_first) selector.preview_selection({100,100,500,350},{{MarkTool::Line,RGB(237,13,47),{{150,150},{300,150}},L""}});
+        NativeWork driver;driver.start([&] {try {drive_copy(selected_first);} catch(...) {failure=std::current_exception();}});
+        const auto selected=selector.run(nullptr,{80,80,980,680});driver.join();if(failure) std::rethrow_exception(failure);
+        const RECT expected=selected_first?RECT{100,100,500,350}:RECT{200,200,400,300};
+        require(selected.action==SelectionAction::Copy && EqualRect(&selected.rect,&expected),"Copy shortcut lost the selected area");
+        require(selected.marks.size()==(selected_first?1u:0u),"A stray click discarded an annotation");
+    }
+    for(const auto& shortcut:selection_shortcuts) {
+        require(RegisterHotKey(nullptr,779,MOD_CONTROL|MOD_NOREPEAT,shortcut.key)!=FALSE,"Selector retained a copy shortcut after closing");
+        UnregisterHotKey(nullptr,779);
     }
     const DWORD drawing_objects=GetGuiResources(GetCurrentProcess(),GR_GDIOBJECTS);
     const RECT adjusted[]={{220,160,620,410},{100,100,550,380},{80,70,500,350},{0,0,500,350},{500,350,900,600}};

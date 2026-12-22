@@ -265,6 +265,8 @@ inline bool copy_image(HWND owner,const Image& image,const std::filesystem::path
 }
 
 inline constexpr int selection_escape_hotkey_id=1;
+struct SelectionShortcut {int id;UINT key;};
+inline constexpr SelectionShortcut selection_shortcuts[]={{2,'A'},{3,'C'},{4,'S'}};
 
 class SelectionSurface {
     HDC dc_=nullptr;
@@ -313,14 +315,14 @@ class RegionSelector {
     int magnifier_cell_=8;
     bool pointer_inside_=false,magnifier_enabled_=false,window_snapping_=false;
     std::wstring magnifier_label_;
-    std::vector<Annotation> marks_;
+    std::vector<Annotation> marks_,replaced_marks_;
     Annotation current_;
-    MarkTool tool_=MarkTool::Select;
+    MarkTool tool_=MarkTool::Select,replaced_tool_=MarkTool::Select;
     COLORREF color_=RGB(255,0,0);
     HFONT font_=nullptr;
     SelectionAction action_=SelectionAction::Cancel;
     int drag_=0,resize_=0,hover_=-1;
-    bool quick_copy_=false,finished_=false;
+    bool quick_copy_=false,finished_=false,shortcuts_registered_=false,notice_=false;
     RECT vertical_{},horizontal_{},hint_bounds_{};
     std::wstring hint_;
 
@@ -328,10 +330,12 @@ class RegionSelector {
         return {std::clamp(p.x,0l,LONG(image_.width)),std::clamp(p.y,0l,LONG(image_.height))};
     }
     void layout() {
+        if(notice_ && valid_rect(selection_)) {notice_=false;hint_.clear();}
         RECT area{0,0,LONG(image_.width),LONG(image_.height)};
         if(window_) {
             POINT origin{};ClientToScreen(window_,&origin);
-            const POINT corner{origin.x+selection_.right-1,origin.y+selection_.bottom-1};
+            const POINT target=notice_?pointer_:POINT{selection_.right-1,selection_.bottom-1};
+            const POINT corner{origin.x+target.x,origin.y+target.y};
             MONITORINFO monitor{};monitor.cbSize=sizeof(monitor);
             if(GetMonitorInfoW(MonitorFromPoint(corner,MONITOR_DEFAULTTONEAREST),&monitor)) {
                 OffsetRect(&monitor.rcMonitor,-origin.x,-origin.y);RECT visible{};
@@ -342,14 +346,16 @@ class RegionSelector {
         const auto bars=selection_toolbars(area,selection_);
         vertical_=bars.first;horizontal_=bars.second;
         hint_bounds_={};
-        if(!hint_.empty() && hover_>=0) {
+        if(!hint_.empty() && (hover_>=0 || notice_)) {
             HDC dc=GetDC(window_);
             if(!dc) throw std::runtime_error("Cannot measure selection tooltip.");
             HGDIOBJ old=SelectObject(dc,font_);SIZE size{};
             const BOOL measured=GetTextExtentPoint32W(dc,hint_.c_str(),int(hint_.size()),&size);
             SelectObject(dc,old);ReleaseDC(window_,dc);
             if(!measured) throw std::runtime_error("Cannot measure selection tooltip.");
-            hint_bounds_=tooltip_rect(area,button_bounds(hover_),{size.cx+16,size.cy+10},hover_<8 || hover_>=11);
+            const RECT near_pointer{pointer_.x-12,pointer_.y-12,pointer_.x+12,pointer_.y+12};
+            hint_bounds_=tooltip_rect(area,notice_?near_pointer:button_bounds(hover_),{size.cx+16,size.cy+10},
+                                      !notice_ && (hover_<8 || hover_>=11));
         }
     }
     bool update_pointer(POINT point) {
@@ -448,7 +454,9 @@ class RegionSelector {
             if(popup && popup!=window_) SendMessageW(popup,WM_CLOSE,0,0);
         }
         commit_text(action==SelectionAction::Cancel);
-        if(action!=SelectionAction::Cancel && !valid_rect(selection_)) return;
+        if(action!=SelectionAction::Cancel && !valid_rect(selection_)) {
+            notice_=true;hint_=L"Drag to select an area first";invalidate();return;
+        }
         if(GetCapture()==window_) ReleaseCapture();
         drag_=0;action_=action;finished_=true;ShowWindow(window_,SW_HIDE);
     }
@@ -482,7 +490,7 @@ class RegionSelector {
         const int button_index=hit_button(p);
         if(button_index>=0) {button(button_index);return;}
         commit_text();
-        hint_.clear();hover_=-1;
+        hint_.clear();hover_=-1;notice_=false;
         anchor_=clamp_point(p);drag_start_=selection_;
         snap_pending_=valid_rect(selection_)?RECT{}:window_snap_at(snap_windows_,anchor_);
         snap_hover_={};
@@ -501,7 +509,8 @@ class RegionSelector {
         } else if(valid_rect(selection_) && PtInRect(&selection_,p)) drag_=2;
         else {
             drag_=valid_rect(snap_pending_)?5:1;snap_hover_=snap_pending_;
-            selection_={anchor_.x,anchor_.y,anchor_.x,anchor_.y};marks_.clear();
+            selection_={anchor_.x,anchor_.y,anchor_.x,anchor_.y};
+            replaced_marks_=std::move(marks_);marks_.clear();replaced_tool_=tool_;
             tool_=MarkTool::Select;quick_copy_=(GetKeyState(VK_CONTROL)&0x8000)!=0;
         }
         SetCapture(window_);invalidate();
@@ -543,7 +552,7 @@ class RegionSelector {
             static const wchar_t* names[]={L"Pencil",L"Line",L"Arrow",L"Rectangle",L"Marker",L"Text",
                 L"Color",L"Undo (Ctrl+Z)",L"Copy (Ctrl+C)",L"Save (Ctrl+S)",L"Cancel (Esc)",
                 L"Redact (R) - opaque",L"Blur (B) - use Redact for secrets",L"Pixelate (P) - use Redact for secrets"};
-            hint_=hover_>=0?names[hover_]:L"";
+            if(!notice_) hint_=hover_>=0?names[hover_]:L"";
             const int handle=hit_handle(p);
             LPCWSTR cursor=IDC_CROSS;
             if(hover_>=0) cursor=IDC_HAND;
@@ -567,6 +576,13 @@ class RegionSelector {
         mouse_move(p);
         const int previous=drag_;drag_=0;ReleaseCapture();
         if(previous==5) selection_=snap_pending_;
+        // A stray click outside must not discard the selection; with snapping it frees the next window pick.
+        if(previous==1 && !window_snapping_ && valid_rect(drag_start_)
+           && selection_.right-selection_.left<GetSystemMetrics(SM_CXDRAG)
+           && selection_.bottom-selection_.top<GetSystemMetrics(SM_CYDRAG)) {
+            selection_=drag_start_;marks_=std::move(replaced_marks_);tool_=replaced_tool_;quick_copy_=false;
+        }
+        replaced_marks_.clear();
         snap_hover_=snap_pending_={};
         if(previous==2) {
             const LONG dx=selection_.left-drag_start_.left,dy=selection_.top-drag_start_.top;
@@ -576,13 +592,33 @@ class RegionSelector {
         if((previous==1 || previous==5) && quick_copy_ && valid_rect(selection_)) finish(SelectionAction::Copy);
         invalidate();
     }
+    void command(UINT key) {
+        if(key=='C') finish(SelectionAction::Copy);
+        else if(key=='S') finish(SelectionAction::Save);
+        else if(key=='A') {commit_text();selection_={0,0,LONG(image_.width),LONG(image_.height)};invalidate();}
+    }
+    // Windows can refuse focus, which would send these shortcuts to the app underneath.
+    void register_shortcuts() {
+        shortcuts_registered_=true;
+        for(const auto& shortcut:selection_shortcuts)
+            RegisterHotKey(window_,shortcut.id,MOD_CONTROL|MOD_NOREPEAT,shortcut.key);
+    }
+    void release_shortcuts() {
+        if(!shortcuts_registered_) return;
+        shortcuts_registered_=false;
+        for(const auto& shortcut:selection_shortcuts) UnregisterHotKey(window_,shortcut.id);
+    }
+    void hotkey(int id) {
+        if(id==selection_escape_hotkey_id) {finish(SelectionAction::Cancel);return;}
+        for(const auto& shortcut:selection_shortcuts) if(shortcut.id==id) {
+            SetForegroundWindow(window_);command(shortcut.key);return;
+        }
+    }
     void key(UINT key) {
         const bool ctrl=(GetKeyState(VK_CONTROL)&0x8000)!=0,shift=(GetKeyState(VK_SHIFT)&0x8000)!=0;
         if(key==VK_ESCAPE || (ctrl && key=='X')) {finish(SelectionAction::Cancel);return;}
-        if(ctrl && key=='C') {finish(SelectionAction::Copy);return;}
-        if(ctrl && key=='S') {finish(SelectionAction::Save);return;}
+        if(ctrl && (key=='A' || key=='C' || key=='S')) {command(key);return;}
         if(ctrl && key=='Z') {commit_text(true);if(!marks_.empty()) marks_.pop_back();invalidate();return;}
-        if(ctrl && key=='A') {commit_text();selection_={0,0,LONG(image_.width),LONG(image_.height)};invalidate();return;}
         if(key=='V') {tool_=MarkTool::Select;invalidate();return;}
         if(!ctrl && valid_rect(selection_) && (key=='R' || key=='B' || key=='P')) {
             commit_text();tool_=key=='R'?MarkTool::Redact:key=='B'?MarkTool::Blur:MarkTool::Pixelate;invalidate();return;
@@ -722,10 +758,11 @@ class RegionSelector {
             case WM_PRINTCLIENT:self->paint(reinterpret_cast<HDC>(wp));return 0;
             case WM_LBUTTONDOWN:self->mouse_down({GET_X_LPARAM(lp),GET_Y_LPARAM(lp)});return 0;
             case WM_MOUSEMOVE:self->mouse_move({GET_X_LPARAM(lp),GET_Y_LPARAM(lp)});return 0;
-            case WM_MOUSELEAVE:self->hint_.clear();self->hover_=-1;self->snap_hover_={};self->pointer_inside_=false;self->invalidate();return 0;
+            case WM_MOUSELEAVE:self->hint_.clear();self->notice_=false;self->hover_=-1;self->snap_hover_={};self->pointer_inside_=false;self->invalidate();return 0;
             case WM_LBUTTONUP:self->mouse_up({GET_X_LPARAM(lp),GET_Y_LPARAM(lp)});return 0;
             case WM_RBUTTONUP:self->commit_text(true);self->tool_=MarkTool::Select;self->invalidate();return 0;
-            case WM_HOTKEY:if(wp==selection_escape_hotkey_id) self->finish(SelectionAction::Cancel);return 0;
+            case WM_HOTKEY:self->hotkey(int(wp));return 0;
+            case WM_ACTIVATE:if(LOWORD(wp)!=WA_INACTIVE) self->release_shortcuts();break;
             case WM_KEYDOWN:self->key(UINT(wp));return 0;
             case WM_CLOSE:self->finish(SelectionAction::Cancel);return 0;
             case WM_DISPLAYCHANGE:self->finish(SelectionAction::Cancel);return 0;
@@ -836,11 +873,12 @@ public:
         if(!window_) throw std::runtime_error("Cannot open selection interface.");
         SetWindowDisplayAffinity(window_,0x11);
         const bool escape_registered=RegisterHotKey(window_,selection_escape_hotkey_id,MOD_NOREPEAT,VK_ESCAPE)!=FALSE;
-        struct ReleaseEscape {
-            HWND window;bool registered;
-            ~ReleaseEscape(){if(registered) UnregisterHotKey(window,selection_escape_hotkey_id);}
-        } release_escape{window_,escape_registered};
+        struct ReleaseKeys {
+            RegionSelector& selector;bool escape;
+            ~ReleaseKeys(){if(escape) UnregisterHotKey(selector.window_,selection_escape_hotkey_id);selector.release_shortcuts();}
+        } release_keys{*this,escape_registered};
         ShowWindow(window_,SW_SHOW);SetForegroundWindow(window_);SetFocus(window_);
+        if(GetForegroundWindow()!=window_) register_shortcuts();
         POINT pointer{};if(GetCursorPos(&pointer) && ScreenToClient(window_,&pointer)) mouse_move(pointer);
         MSG message{};
         while(!finished_) {
