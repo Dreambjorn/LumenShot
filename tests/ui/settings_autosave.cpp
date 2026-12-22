@@ -245,6 +245,22 @@ int wmain(int argc,wchar_t** argv) try {
     if(!app.displays.empty()) {
         choose(MonitorChoice,1);require(load_settings().monitor==app.displays.front().device_name,"Monitor choice did not persist automatically");
         choose(MonitorChoice,0);require(load_settings().monitor.empty(),"Active-monitor choice did not persist");
+        const auto entries=SendDlgItemMessageW(window,MonitorChoice,CB_GETCOUNT,0,0);const auto connected=app.displays.size();
+        const auto change_displays=[&] {
+            app.displays.clear();SendMessageW(window,WM_DISPLAYCHANGE,32,0);
+            const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(3);
+            while(app.displays.empty() && std::chrono::steady_clock::now()<deadline) {
+                MSG message{};while(PeekMessageW(&message,nullptr,0,0,PM_REMOVE)){TranslateMessage(&message);DispatchMessageW(&message);}
+                Sleep(5);
+            }
+        };
+        change_displays();
+        require(app.displays.size()==connected && SendDlgItemMessageW(window,MonitorChoice,CB_GETCOUNT,0,0)==entries
+                && SendDlgItemMessageW(window,MonitorChoice,CB_GETCURSEL,0,0)==0,"A display change did not refresh the monitor list");
+        app.settings.monitor=L"owned-disconnected-display";change_displays();
+        require(SendDlgItemMessageW(window,MonitorChoice,CB_GETCURSEL,0,0)==CB_ERR && app.settings.monitor==L"owned-disconnected-display",
+                "A disconnected monitor was shown as another choice or forgotten");
+        choose(MonitorChoice,0);require(load_settings().monitor.empty(),"A disconnected monitor could not be replaced");
     }
     app.show_page(ImagePage);
     require(!IsWindowVisible(magnifier) && !IsWindowVisible(snapping),"Selector checkboxes leaked onto the Image tab");

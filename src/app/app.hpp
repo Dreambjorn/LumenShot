@@ -10,7 +10,7 @@ namespace hdrshot {
 
 inline constexpr wchar_t window_class[] = L"LumenShotAppWindow";
 inline constexpr UINT done_message = WM_APP + 1, tray_message = WM_APP + 2;
-inline constexpr int hotkey_id = 1, cancel_hotkey_id = 2, tray_id = 1, countdown_timer = 1, settings_timer = 2, hotkey_retry_timer = 3;
+inline constexpr int hotkey_id = 1, cancel_hotkey_id = 2, tray_id = 1, countdown_timer = 1, settings_timer = 2, hotkey_retry_timer = 3, monitors_timer = 4;
 enum ControlId { Folder=100, Browse, MonitorChoice, BackendChoice, ContentChoice, PaperWhite,
                  Exposure, KeepOriginal, ModifierCtrl, ModifierShift, ModifierAlt, KeyChoice,
                  CaptureButton, SaveButton=114, FolderButton, ExitButton, Status, HdrFormatChoice, StartWithWindows, DarkMode, SettingsTabs, Sharpness, SharpnessValue, ImageSize, LicensesButton, PeakNits=127, ShowMagnifier, HdrAnnotationChoice, HdrAnnotationLabel, WindowSnapping=132,
@@ -53,6 +53,8 @@ struct App {
     void retry_hotkey();
     void create_controls();
     void add_tray_icon();
+    void list_monitors();
+    void refresh_monitors();
     void show_page(int page);
     void update_hdr_choice();
     void update_option_tooltip(HWND list,int control,POINT point);

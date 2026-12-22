@@ -92,15 +92,7 @@ void App::create_controls() {
     creating_page=CapturePage;
     label(L"Capture monitor",left,168,column_width);label(L"Capture method",right,168,column_width);
     displays=monitors();
-    std::vector<std::wstring> monitor_names{L"Monitor with active window"};
-    int selected=0;
-    for(std::size_t i=0;i<displays.size();++i) {
-        const auto& monitor=displays[i];monitor_names.push_back(monitor_label(monitor));
-        if(monitor.device_name==settings.monitor)selected=int(i)+1;
-    }
-    monitor_names.push_back(L"All monitors");
-    if(settings.monitor==L"*") selected=int(displays.size())+1;
-    add_combo(MonitorChoice,monitor_names,selected,left,194,column_width);
+    add_combo(MonitorChoice,{},-1,left,194,column_width);list_monitors();
     add_combo(BackendChoice,{L"Automatic (WGC, then DXGI)",L"WGC",L"DXGI"},int(settings.backend),right,194,column_width);
     label(L"Screenshot shortcut",left,236,column_width);
     const struct {int id;const wchar_t* text;UINT modifier;int x;} modifiers[]={
@@ -207,6 +199,30 @@ void App::add_tray_icon() {
     if(Shell_NotifyIconW(NIM_ADD,&icon)) tray_added=true;
 }
 
+void App::list_monitors() {
+    HWND combo=GetDlgItem(window,MonitorChoice);
+    SendMessageW(combo,CB_RESETCONTENT,0,0);
+    const auto add=[&](const std::wstring& name){SendMessageW(combo,CB_ADDSTRING,0,reinterpret_cast<LPARAM>(name.c_str()));};
+    // A disconnected choice stays blank, so it returns with its monitor.
+    int selected=settings.monitor.empty()?0:-1;
+    add(L"Monitor with active window");
+    for(std::size_t i=0;i<displays.size();++i) {
+        add(monitor_label(displays[i]));
+        if(displays[i].device_name==settings.monitor) selected=int(i)+1;
+    }
+    add(L"All monitors");
+    if(settings.monitor==L"*") selected=int(displays.size())+1;
+    SendMessageW(combo,CB_SETCURSEL,selected,0);
+}
+
+void App::refresh_monitors() {
+    KillTimer(window,monitors_timer);
+    // Rebuilding an open list would close it under the user.
+    if(SendDlgItemMessageW(window,MonitorChoice,CB_GETDROPPEDSTATE,0,0)) {SetTimer(window,monitors_timer,500,nullptr);return;}
+    try {displays=monitors();} catch(const std::exception&) {return;} // Every monitor can be gone briefly.
+    list_monitors();
+}
+
 void App::show_page(int page) {
     hide_option_tooltip();
     active_page=std::clamp(page,0,int(SettingsPageCount)-1);TabCtrl_SetCurSel(GetDlgItem(window,SettingsTabs),active_page);
@@ -293,7 +309,7 @@ void App::read_controls(int changed) {
     }
     if(!changed || changed==MonitorChoice) {
         const LRESULT index=SendDlgItemMessageW(window,MonitorChoice,CB_GETCURSEL,0,0);
-        next.monitor=index==LRESULT(displays.size()+1)?L"*"
+        if(index!=CB_ERR) next.monitor=index==LRESULT(displays.size()+1)?L"*"
             :index>0 && std::size_t(index)<=displays.size()?displays[std::size_t(index)-1].device_name:L"";
     }
     if(!changed || changed==BackendChoice)
@@ -522,6 +538,7 @@ LRESULT CALLBACK window_proc(HWND window,UINT message,WPARAM wp,LPARAM lp) {
         case WM_TIMER:
             if(wp==settings_timer) app->flush_edits();
             if(wp==hotkey_retry_timer) app->retry_hotkey();
+            if(wp==monitors_timer) app->refresh_monitors();
             if (wp==countdown_timer && app->countdown>0 && --app->countdown<=0) {KillTimer(window,countdown_timer);app->begin_work();}
             return 0;
         case WM_HOTKEY:
@@ -529,7 +546,8 @@ LRESULT CALLBACK window_proc(HWND window,UINT message,WPARAM wp,LPARAM lp) {
             if(wp==cancel_hotkey_id) app->cancel_capture();
             return 0;
         case WM_KEYDOWN: if(wp==VK_ESCAPE) {app->cancel_capture();return 0;}break;
-        case WM_DISPLAYCHANGE: forget_capture_items();break;
+        // Several arrive per change, before the new layout settles.
+        case WM_DISPLAYCHANGE: forget_capture_items();SetTimer(window,monitors_timer,500,nullptr);break;
         case done_message: app->finish_work();return 0;
         case tray_message:
             if (lp==WM_RBUTTONUP) app->tray_menu();
@@ -537,7 +555,7 @@ LRESULT CALLBACK window_proc(HWND window,UINT message,WPARAM wp,LPARAM lp) {
             return 0;
         case WM_CLOSE: app->flush_edits();ShowWindow(window,SW_HIDE);return 0;
         case WM_DESTROY: {
-            KillTimer(window,hotkey_retry_timer);
+            KillTimer(window,hotkey_retry_timer);KillTimer(window,monitors_timer);
             UnregisterHotKey(window,hotkey_id);app->release_escape();
             NOTIFYICONDATAW icon{};icon.cbSize=sizeof(icon);icon.hWnd=window;icon.uID=tray_id;
             Shell_NotifyIconW(NIM_DELETE,&icon);PostQuitMessage(0);return 0;

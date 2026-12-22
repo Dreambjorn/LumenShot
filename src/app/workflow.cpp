@@ -12,7 +12,7 @@ CapturedInput capture_input(const Settings& settings,HMONITOR foreground) {
         [&](const Monitor& monitor){return monitor.device_name==settings.monitor;});
     else found=std::find_if(displays.begin(),displays.end(),
         [&](const Monitor& monitor){return monitor.handle==foreground;});
-    if(found==displays.end()) throw std::runtime_error("Selected monitor is no longer connected. Restart settings.");
+    if(found==displays.end()) throw std::runtime_error("Selected monitor is no longer connected. Choose another monitor in settings.");
     CapturedInput input;input.bounds=found->bounds;
     input.frame=capture(*found,settings.backend,&input.sdr);
     return input;

@@ -107,12 +107,10 @@ inline std::vector<Monitor> monitors() {
     std::vector<Monitor> result;
     for (UINT a = 0;; ++a) {
         ComPtr<IDXGIAdapter1> adapter;
-        if (factory->EnumAdapters1(a, &adapter) == DXGI_ERROR_NOT_FOUND) break;
-        if (!adapter) continue;
+        if (FAILED(factory->EnumAdapters1(a, &adapter)) || !adapter) break;
         for (UINT o = 0;; ++o) {
             ComPtr<IDXGIOutput> output;
-            if (adapter->EnumOutputs(o, &output) == DXGI_ERROR_NOT_FOUND) break;
-            if (!output) continue;
+            if (FAILED(adapter->EnumOutputs(o, &output)) || !output) break;
             DXGI_OUTPUT_DESC description{};
             check(output->GetDesc(&description), "Cannot read monitor information");
             if (!description.AttachedToDesktop) continue;
