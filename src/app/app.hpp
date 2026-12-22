@@ -65,6 +65,7 @@ struct App {
     void release_escape();
     void cancel_capture();
     void begin_work();
+    bool select_region();
     void finish_work();
     void browse();
     void tray_menu();

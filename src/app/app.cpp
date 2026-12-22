@@ -80,7 +80,7 @@ void App::begin_work() {
     busy=true;preparing=true;cancel_requested=false;capture_settings=settings;listen_for_escape();
     set_status(L"Capturing...");
     const Settings snapshot=capture_settings;
-    worker.start([this,snapshot,foreground] {
+    const auto work=[this,snapshot,foreground] {
         try {
             Runtime runtime;
             auto captured=capture_input(snapshot,foreground);
@@ -89,7 +89,64 @@ void App::begin_work() {
         }
         catch (const std::exception& error) { result={};result.status=L"Screenshot failed";result.details=widen(error.what()); }
         PostMessageW(window,done_message,0,0);
+    };
+    try {worker.start(work);}
+    catch(...) {busy=preparing=false;release_escape();throw;}
+}
+
+// Returns false when the user cancels.
+bool App::select_region() {
+    busy=true;
+    SelectionResult selected;
+    Image converted;
+    Frame cropped;
+    RECT margin{};
+    {
+        RegionSelector selector(std::move(result.preview),capture_settings.show_magnifier,capture_settings.window_snapping);
+        active_selector=&selector;
+        struct ClearSelector {RegionSelector*& value;~ClearSelector(){value=nullptr;}} clear{active_selector};
+        selected=selector.run(window,result.bounds);
+        if(selected.action!=SelectionAction::Cancel) {
+            margin=sharpen_margin(selected.rect,selector.image(),capture_settings);
+            converted=crop_image(selector.image(),margin);
+            cropped=crop_frame(result.frame,selected.rect);
+        }
+    }
+    result={};release_escape();
+    if(selected.action==SelectionAction::Cancel) return false;
+    const Settings snapshot=capture_settings;
+    worker.start([this,snapshot,selected,margin,cropped=std::move(cropped),converted=std::move(converted)]() mutable {
+        try {
+            Runtime runtime;
+            const POINT origin{selected.rect.left,selected.rect.top};
+            // Remove secrets before resampling or sharpening can spread them into neighbouring pixels.
+            apply_privacy_marks(converted,selected.marks,{margin.left,margin.top},1,1,true);
+            if(snapshot.keep_original && cropped.hdr) apply_privacy_marks(cropped,selected.marks,origin,1,1,true);
+            if(snapshot.scale!=100) scale_image(converted,snapshot.scale,snapshot.sharpness);
+            else if(snapshot.sharpness) {
+                sharpen_image(converted,snapshot.sharpness);
+                converted=crop_image(converted,{selected.rect.left-margin.left,selected.rect.top-margin.top,
+                                                selected.rect.right-margin.left,selected.rect.bottom-margin.top});
+            }
+            if(snapshot.keep_original && cropped.hdr) enhance_hdr(cropped,snapshot.scale,snapshot.sharpness);
+            const double scale_x=double(converted.width)/(selected.rect.right-selected.rect.left);
+            const double scale_y=double(converted.height)/(selected.rect.bottom-selected.rect.top);
+            Image hdr_base;
+            if(snapshot.keep_original && cropped.hdr) {
+                if(snapshot.annotate_hdr) annotate_hdr(cropped,selected.marks,origin,scale_x,scale_y,snapshot.color.paper_white);
+                else apply_privacy_marks(cropped,selected.marks,origin,scale_x,scale_y);
+                if(!snapshot.annotate_hdr && snapshot.hdr_format==HdrFormat::UltraJpeg && !selected.marks.empty()) {
+                    hdr_base=converted;apply_privacy_marks(hdr_base,selected.marks,origin,scale_x,scale_y);
+                }
+            }
+            annotate(converted,selected.marks,origin,scale_x,scale_y);
+            result=process_output(snapshot,cropped,converted,{},selected.action==SelectionAction::Copy,
+                                  hdr_base.bgra.empty()?nullptr:&hdr_base);
+        }
+        catch(const std::exception& error) {result={};result.status=L"Screenshot failed";result.details=widen(error.what());}
+        PostMessageW(window,done_message,0,0);
     });
+    return true;
 }
 
 void App::finish_work() {
@@ -102,60 +159,14 @@ void App::finish_work() {
         cancel_requested=false;
     }
     if(result.needs_selection) {
-        busy=true;
-        SelectionResult selected;
-        Image converted;
-        Frame cropped;
-        RECT margin{};
-        {
-            RegionSelector selector(std::move(result.preview),capture_settings.show_magnifier,capture_settings.window_snapping);
-            active_selector=&selector;
-            struct ClearSelector {RegionSelector*& value;~ClearSelector(){value=nullptr;}} clear{active_selector};
-            selected=selector.run(window,result.bounds);
-            if(selected.action!=SelectionAction::Cancel) {
-                margin=sharpen_margin(selected.rect,selector.image(),capture_settings);
-                converted=crop_image(selector.image(),margin);
-                cropped=crop_frame(result.frame,selected.rect);
-            }
+        // A failure here must not leave the app busy, which would block every later capture.
+        try {
+            if(select_region()) return;
+            result.success=true;result.canceled=true;result.status=L"Capture canceled";
+        } catch(const std::exception& error) {
+            result={};result.status=L"Screenshot failed";result.details=widen(error.what());
         }
-        result={};busy=false;release_escape();
-        if(selected.action!=SelectionAction::Cancel) {
-            const Settings snapshot=capture_settings;
-            busy=true;
-            worker.start([this,snapshot,selected,margin,cropped=std::move(cropped),converted=std::move(converted)]() mutable {
-                try {
-                    Runtime runtime;
-                    const POINT origin{selected.rect.left,selected.rect.top};
-                    // Remove secrets before resampling or sharpening can spread them into neighbouring pixels.
-                    apply_privacy_marks(converted,selected.marks,{margin.left,margin.top},1,1,true);
-                    if(snapshot.keep_original && cropped.hdr) apply_privacy_marks(cropped,selected.marks,origin,1,1,true);
-                    if(snapshot.scale!=100) scale_image(converted,snapshot.scale,snapshot.sharpness);
-                    else if(snapshot.sharpness) {
-                        sharpen_image(converted,snapshot.sharpness);
-                        converted=crop_image(converted,{selected.rect.left-margin.left,selected.rect.top-margin.top,
-                                                        selected.rect.right-margin.left,selected.rect.bottom-margin.top});
-                    }
-                    if(snapshot.keep_original && cropped.hdr) enhance_hdr(cropped,snapshot.scale,snapshot.sharpness);
-                    const double scale_x=double(converted.width)/(selected.rect.right-selected.rect.left);
-                    const double scale_y=double(converted.height)/(selected.rect.bottom-selected.rect.top);
-                    Image hdr_base;
-                    if(snapshot.keep_original && cropped.hdr) {
-                        if(snapshot.annotate_hdr) annotate_hdr(cropped,selected.marks,origin,scale_x,scale_y,snapshot.color.paper_white);
-                        else apply_privacy_marks(cropped,selected.marks,origin,scale_x,scale_y);
-                        if(!snapshot.annotate_hdr && snapshot.hdr_format==HdrFormat::UltraJpeg && !selected.marks.empty()) {
-                            hdr_base=converted;apply_privacy_marks(hdr_base,selected.marks,origin,scale_x,scale_y);
-                        }
-                    }
-                    annotate(converted,selected.marks,origin,scale_x,scale_y);
-                    result=process_output(snapshot,cropped,converted,{},selected.action==SelectionAction::Copy,
-                                          hdr_base.bgra.empty()?nullptr:&hdr_base);
-                }
-                catch(const std::exception& error) {result={};result.status=L"Screenshot failed";result.details=widen(error.what());}
-                PostMessageW(window,done_message,0,0);
-            });
-            return;
-        }
-        result.success=true;result.canceled=true;result.status=L"Capture canceled";
+        busy=false;
     }
     release_escape();
     if(!result.clipboard.bgra.empty()) {

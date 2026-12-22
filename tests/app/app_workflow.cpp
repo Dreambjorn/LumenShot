@@ -361,6 +361,11 @@ int wmain(int argc,wchar_t** argv) try {
         }
     std::cout<<privacy_exports<<" privacy workflows passed: native tools, immutable captures, scaled/sharpened PNG, all JPEG qualities, HDR fallback/reconstruction, AVIF and JPEG XR; covered-secret variants encode identically.\n";
     app.settings.folder=future_folder;
+    app.busy=true;app.preparing=true;app.cancel_requested=false;app.listen_for_escape();
+    app.worker.start([&]{app.result={};app.result.preview.width=8;app.result.preview.height=8;app.result.needs_selection=true;});
+    app.finish_work();
+    if(app.busy || app.escape_registered || app.active_selector || app.result.success || app.result.status!=L"Screenshot failed")
+        throw std::runtime_error("A failed selector blocked later captures.");
     app.busy=true;app.preparing=true;app.listen_for_escape();
     app.worker.start([&] {
         app.result={};app.result.frame=frame;app.result.preview=render_sdr(frame,app.settings.color);
