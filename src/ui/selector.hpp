@@ -220,48 +220,81 @@ inline std::vector<std::uint8_t> clipboard_file(const std::filesystem::path& pat
     std::memcpy(data.data()+sizeof(header),name.data(),name.size()*sizeof(wchar_t));
     return data;
 }
-inline bool copy_image(HWND owner,const Image& image,const std::filesystem::path& hdr_file={},bool hdr_only=false) {
-    DiagnosticTimer timing(DiagnosticStage::Clipboard);
-    struct Blocks {
-        HGLOBAL image=nullptr,file=nullptr,effect=nullptr;
-        ~Blocks(){if(image) GlobalFree(image);if(file) GlobalFree(file);if(effect) GlobalFree(effect);}
-    } blocks;
-    const auto allocate=[](const std::vector<std::uint8_t>& data) {
+struct ClipboardBlocks {
+    HGLOBAL image=nullptr,file=nullptr,effect=nullptr;
+    UINT effect_format=0;
+    ClipboardBlocks()=default;
+    ClipboardBlocks(const ClipboardBlocks&)=delete;
+    ClipboardBlocks& operator=(const ClipboardBlocks&)=delete;
+    ~ClipboardBlocks(){if(image) GlobalFree(image);if(file) GlobalFree(file);if(effect) GlobalFree(effect);}
+    static HGLOBAL allocate(const std::vector<std::uint8_t>& data) {
         HGLOBAL block=GlobalAlloc(GMEM_MOVEABLE,data.size());
         if(!block) throw std::runtime_error("Cannot allocate clipboard image.");
         void* memory=GlobalLock(block);
         if(!memory) {GlobalFree(block);throw std::runtime_error("Cannot access clipboard image.");}
         std::memcpy(memory,data.data(),data.size());GlobalUnlock(block);return block;
-    };
-    blocks.image=allocate(clipboard_dib(image));
-    UINT effect_format=0;
-    if(!hdr_file.empty()) {
+    }
+    void prepare_file(const std::filesystem::path& path) {
+        if(path.empty()) return;
         try {
-            const auto file=clipboard_file(hdr_file);
+            const auto data=clipboard_file(path);
             effect_format=RegisterClipboardFormatW(CFSTR_PREFERREDDROPEFFECT);
             if(!effect_format) throw std::runtime_error("Cannot register clipboard file copying.");
-            const DWORD effect=DROPEFFECT_COPY;
-            std::vector<std::uint8_t> data(sizeof(effect));std::memcpy(data.data(),&effect,sizeof(effect));
-            blocks.effect=allocate(data);blocks.file=allocate(file);
+            const DWORD copying=DROPEFFECT_COPY;
+            std::vector<std::uint8_t> preference(sizeof(copying));std::memcpy(preference.data(),&copying,sizeof(copying));
+            effect=allocate(preference);file=allocate(data);
         } catch(const std::exception&) {}
     }
-    bool opened=false;
-    for(int i=0;i<12 && !opened;++i) {opened=OpenClipboard(owner)!=FALSE;if(!opened) Sleep(15);}
-    if(!opened) throw std::runtime_error("Clipboard is busy. Try copying again.");
-    struct Close {~Close(){CloseClipboard();}} close;
+    // Published blocks belong to Windows and must not be freed here.
+    void publish_image() {
+        if(!image) return;
+        if(!SetClipboardData(CF_DIBV5,image)) throw std::runtime_error("Cannot copy screenshot to clipboard.");
+        image=nullptr;
+    }
+    bool publish_file() {
+        if(!SetClipboardData(effect_format,effect)) return false;
+        effect=nullptr;
+        if(!SetClipboardData(CF_HDROP,file)) return false;
+        file=nullptr;return true;
+    }
+};
+// Clipboard history, sync and remote-desktop tools can hold it well past 200 ms.
+inline constexpr ULONGLONG clipboard_wait_ms=2000;
+class ClipboardSession {
+public:
+    explicit ClipboardSession(HWND owner) {
+        const auto deadline=GetTickCount64()+clipboard_wait_ms;
+        while(!OpenClipboard(owner)) {
+            if(GetTickCount64()>=deadline) throw std::runtime_error("Clipboard is busy. Try copying again.");
+            Sleep(15);
+        }
+    }
+    ~ClipboardSession(){CloseClipboard();}
+    ClipboardSession(const ClipboardSession&)=delete;
+    ClipboardSession& operator=(const ClipboardSession&)=delete;
+};
+inline bool copy_image(HWND owner,const Image& image,const std::filesystem::path& hdr_file={},bool hdr_only=false) {
+    DiagnosticTimer timing(DiagnosticStage::Clipboard);
+    ClipboardBlocks blocks;
+    blocks.image=ClipboardBlocks::allocate(clipboard_dib(image));blocks.prepare_file(hdr_file);
+    ClipboardSession session(owner);
     if(!EmptyClipboard()) throw std::runtime_error("Cannot copy screenshot to clipboard.");
-    const auto publish_sdr=[&] {
-        if(!blocks.image) return;
-        if(!SetClipboardData(CF_DIBV5,blocks.image)) throw std::runtime_error("Cannot copy screenshot to clipboard.");
-        blocks.image=nullptr;
-    };
-    if(!hdr_only || !blocks.file) publish_sdr();
+    if(!hdr_only || !blocks.file) blocks.publish_image();
     if(!blocks.file) return false;
     // Keep the prepared SDR handle until both HDR publications succeed.
-    if(!SetClipboardData(effect_format,blocks.effect)) {publish_sdr();return false;}
-    blocks.effect=nullptr;
-    if(!SetClipboardData(CF_HDROP,blocks.file)) {publish_sdr();return false;}
-    blocks.file=nullptr;return true;
+    if(!blocks.publish_file()) {blocks.publish_image();return false;}
+    return true;
+}
+enum class ClipboardAppend { Added, Failed, Replaced };
+// Adds the finished HDR file beside the SDR image unless something newer was copied meanwhile.
+inline ClipboardAppend append_clipboard_file(HWND owner,const std::filesystem::path& hdr_file) {
+    DiagnosticTimer timing(DiagnosticStage::Clipboard);
+    ClipboardBlocks blocks;blocks.prepare_file(hdr_file);
+    try {
+        ClipboardSession session(owner);
+        if(GetClipboardOwner()!=owner) return ClipboardAppend::Replaced;
+        return blocks.file && blocks.publish_file()?ClipboardAppend::Added:ClipboardAppend::Failed;
+    } catch(const std::exception&) {return ClipboardAppend::Failed;}
 }
 
 inline constexpr int selection_escape_hotkey_id=1;

@@ -32,7 +32,8 @@ RECT sharpen_margin(RECT rect,const Image& image,const Settings& settings) {
 }
 WorkResult process_output(const Settings& settings,const Frame& frame,const Image& converted,
                           const std::filesystem::path& imported,bool clipboard,const Image* hdr_base) {
-    std::filesystem::create_directories(settings.folder);
+    // An unavailable folder must not block copying.
+    if(!clipboard) std::filesystem::create_directories(settings.folder);
     const auto name=screenshot_name();
     const auto output=settings.folder/(name+L".png");
     if(!clipboard) save_image(output,converted);

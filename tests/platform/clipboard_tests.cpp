@@ -1,5 +1,6 @@
 #include "app/app.hpp"
 #include "../image/avif_test_helpers.hpp"
+#include <atomic>
 #include <iostream>
 
 using namespace hdrshot;
@@ -197,6 +198,57 @@ void finish_copy(const std::filesystem::path& path,const wchar_t* expectation) {
     require(text(app.status).find(app.result.status)!=std::wstring::npos,"Clipboard completion did not update application status");
 }
 
+void check_brief_contention(const std::wstring& desktop,const Image& image) {
+    std::atomic<bool> held{false},failed{false};
+    NativeWork holder;holder.start([&] {
+        if(!OpenClipboard(nullptr)) {failed=true;return;}
+        held=true;Sleep(700);CloseClipboard();
+    });
+    while(!held && !failed) Sleep(1);
+    require(!failed,"Cannot hold owned clipboard briefly");
+    run_producer(desktop,{},L"sdr");holder.join();inspect_clipboard(image);
+}
+
+void check_selection_copy(const std::filesystem::path& directory) {
+    HWND owner=CreateWindowExW(0,L"STATIC",L"Owned selection copy",0,0,0,0,0,nullptr,nullptr,GetModuleHandleW(nullptr),nullptr);
+    require(owner!=nullptr,"Cannot create selection copy owner");
+    struct Destroy {HWND value;~Destroy(){DestroyWindow(value);}} destroy{owner};
+    const auto image=clipboard_image();const auto frame=clipboard_frame();
+    SelectionResult selected;selected.action=SelectionAction::Copy;selected.rect={0,0,64,48};
+    const auto complete=[&](WorkResult output) {
+        App app;app.window=owner;app.busy=true;
+        app.worker.start([&]{app.result=std::move(output);});app.finish_work();return app.result;
+    };
+    // A file where the folder belongs makes saving impossible.
+    const auto blocked=directory/L"blocked-folder";std::ofstream(blocked)<<"owned";
+    for(const auto mode:{ClipboardMode::SdrImage,ClipboardMode::Both,ClipboardMode::HdrFile}) {
+        Settings settings;settings.folder=blocked;settings.clipboard_mode=mode;
+        const auto output=process_selection(owner,settings,selected,selected.rect,frame,image);
+        require(output.success && output.sdr_copied==(mode!=ClipboardMode::HdrFile),"Unavailable folder blocked the early SDR copy");
+        if(output.sdr_copied) inspect_clipboard(image);
+        const auto finished=complete(output);
+        require(finished.success && finished.status==L"Copied SDR image to clipboard","Unavailable folder failed the copy");
+        require(finished.details.find(L"HDR image could not be saved: ")!=std::wstring::npos,"Unavailable folder was hidden");
+        inspect_clipboard(image);
+    }
+    Settings settings;settings.folder=directory/L"early-copy";settings.clipboard_mode=ClipboardMode::Both;
+    auto output=process_selection(owner,settings,selected,selected.rect,frame,image);
+    require(output.sdr_copied && !output.clipboard_hdr.empty(),"Both mode lost its early copy or HDR file");
+    inspect_clipboard(image);
+    const auto finished=complete(output);
+    require(finished.status==L"Copied SDR image and HDR file to clipboard","HDR file was not added beside the SDR image");
+    inspect_clipboard(image,output.clipboard_hdr);
+    output=process_selection(owner,settings,selected,selected.rect,frame,image);
+    {
+        require(OpenClipboard(nullptr)!=FALSE && EmptyClipboard(),"Cannot replace owned clipboard");
+        struct Close {~Close(){CloseClipboard();}} close;
+        require(SetClipboardData(CF_UNICODETEXT,ClipboardBlocks::allocate({'n',0,0,0}))!=nullptr,"Cannot publish newer owned text");
+    }
+    const auto replaced=complete(output);
+    require(replaced.success && replaced.details.find(L"clipboard was left alone")!=std::wstring::npos,"Newer clipboard contents went unreported");
+    require(IsClipboardFormatAvailable(CF_UNICODETEXT) && !IsClipboardFormatAvailable(CF_HDROP),"A late HDR file replaced newer clipboard contents");
+}
+
 int wmain(int argc,wchar_t** argv) try {
     if(argc==5 && std::wstring(argv[1])==L"--producer") {producer(argv[2],argv[3],argv[4]);return 0;}
     if(argc!=2) throw std::runtime_error("Specify an owned clipboard evidence directory.");
@@ -264,6 +316,8 @@ int wmain(int argc,wchar_t** argv) try {
     const auto reopened=load_master(result.clipboard_hdr);require(reopened.width==4 && reopened.height==3,"Tiny HDR clipboard fallback changed dimensions");
     settings.folder=directory/L"save-only";result=process_output(settings,frame,image);
     require(result.success && result.clipboard.bgra.empty() && result.clipboard_hdr.empty(),"Save-only workflow acquired clipboard outputs");
+    check_brief_contention(station.desktop,image);
+    check_selection_copy(directory);
     std::cout<<checks<<" isolated clipboard checks passed: exact SDR payload, Unicode HDR files, all JPEG and AVIF qualities, JPEG XR, producer exit, busy clipboard, invalid buffers, missing files, and encoder fallback.\n";
     std::cout<<"Each producer exited before consumer reads. Only an empty, reserved noninteractive station clipboard was changed and then cleared; the interactive clipboard was not opened.\n";
     return 0;

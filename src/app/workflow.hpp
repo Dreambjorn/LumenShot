@@ -11,7 +11,7 @@ struct WorkResult {
     std::filesystem::path clipboard_hdr;
     ClipboardMode clipboard_mode=ClipboardMode::SdrImage;
     RECT bounds{};
-    bool needs_selection=false;
+    bool needs_selection=false,sdr_copied=false;
 };
 
 CapturedInput capture_input(const Settings& settings,HMONITOR foreground);

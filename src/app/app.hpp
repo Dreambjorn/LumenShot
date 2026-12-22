@@ -75,6 +75,7 @@ struct App {
 };
 
 std::wstring text(HWND control);
+WorkResult process_selection(HWND owner,const Settings& settings,const SelectionResult& selected,RECT margin,Frame cropped,Image converted);
 LRESULT CALLBACK window_proc(HWND window,UINT message,WPARAM wp,LPARAM lp);
 
 } // namespace hdrshot

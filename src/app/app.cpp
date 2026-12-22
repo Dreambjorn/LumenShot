@@ -94,6 +94,49 @@ void App::begin_work() {
     catch(...) {busy=preparing=false;release_escape();throw;}
 }
 
+WorkResult process_selection(HWND owner,const Settings& settings,const SelectionResult& selected,RECT margin,Frame cropped,Image converted) {
+    const bool hdr=settings.keep_original && cropped.hdr;
+    const POINT origin{selected.rect.left,selected.rect.top};
+    // Remove secrets before resampling or sharpening can spread them into neighbouring pixels.
+    apply_privacy_marks(converted,selected.marks,{margin.left,margin.top},1,1,true);
+    if(settings.scale!=100) scale_image(converted,settings.scale,settings.sharpness);
+    else if(settings.sharpness) {
+        sharpen_image(converted,settings.sharpness);
+        converted=crop_image(converted,{selected.rect.left-margin.left,selected.rect.top-margin.top,
+                                        selected.rect.right-margin.left,selected.rect.bottom-margin.top});
+    }
+    const double scale_x=double(converted.width)/(selected.rect.right-selected.rect.left);
+    const double scale_y=double(converted.height)/(selected.rect.bottom-selected.rect.top);
+    Image hdr_base;
+    if(hdr && !settings.annotate_hdr && settings.hdr_format==HdrFormat::UltraJpeg && !selected.marks.empty()) {
+        hdr_base=converted;apply_privacy_marks(hdr_base,selected.marks,origin,scale_x,scale_y);
+    }
+    annotate(converted,selected.marks,origin,scale_x,scale_y);
+    const bool copying=selected.action==SelectionAction::Copy;
+    bool copied=false;
+    // HDR encoding can take seconds, so the SDR image goes out first.
+    if(copying && (!hdr || settings.clipboard_mode!=ClipboardMode::HdrFile)) {
+        try {copy_image(owner,converted);copied=true;}
+        catch(const std::exception&) {} // finish_work tries again and reports.
+    }
+    WorkResult output;
+    try {
+        if(hdr) {
+            apply_privacy_marks(cropped,selected.marks,origin,1,1,true);
+            enhance_hdr(cropped,settings.scale,settings.sharpness);
+            if(settings.annotate_hdr) annotate_hdr(cropped,selected.marks,origin,scale_x,scale_y,settings.color.paper_white);
+            else apply_privacy_marks(cropped,selected.marks,origin,scale_x,scale_y);
+        }
+        output=process_output(settings,cropped,converted,{},copying,hdr_base.bgra.empty()?nullptr:&hdr_base);
+    } catch(const std::exception& error) {
+        if(!copied) throw;
+        output.success=true;output.clipboard=std::move(converted);
+        output.details=L"HDR image could not be saved: "+widen(error.what());
+    }
+    output.sdr_copied=copied;
+    return output;
+}
+
 // Returns false when the user cancels.
 bool App::select_region() {
     busy=true;
@@ -114,34 +157,10 @@ bool App::select_region() {
     }
     result={};release_escape();
     if(selected.action==SelectionAction::Cancel) return false;
-    const Settings snapshot=capture_settings;
-    worker.start([this,snapshot,selected,margin,cropped=std::move(cropped),converted=std::move(converted)]() mutable {
+    worker.start([this,snapshot=capture_settings,selected=std::move(selected),margin,cropped=std::move(cropped),converted=std::move(converted)]() mutable {
         try {
             Runtime runtime;
-            const POINT origin{selected.rect.left,selected.rect.top};
-            // Remove secrets before resampling or sharpening can spread them into neighbouring pixels.
-            apply_privacy_marks(converted,selected.marks,{margin.left,margin.top},1,1,true);
-            if(snapshot.keep_original && cropped.hdr) apply_privacy_marks(cropped,selected.marks,origin,1,1,true);
-            if(snapshot.scale!=100) scale_image(converted,snapshot.scale,snapshot.sharpness);
-            else if(snapshot.sharpness) {
-                sharpen_image(converted,snapshot.sharpness);
-                converted=crop_image(converted,{selected.rect.left-margin.left,selected.rect.top-margin.top,
-                                                selected.rect.right-margin.left,selected.rect.bottom-margin.top});
-            }
-            if(snapshot.keep_original && cropped.hdr) enhance_hdr(cropped,snapshot.scale,snapshot.sharpness);
-            const double scale_x=double(converted.width)/(selected.rect.right-selected.rect.left);
-            const double scale_y=double(converted.height)/(selected.rect.bottom-selected.rect.top);
-            Image hdr_base;
-            if(snapshot.keep_original && cropped.hdr) {
-                if(snapshot.annotate_hdr) annotate_hdr(cropped,selected.marks,origin,scale_x,scale_y,snapshot.color.paper_white);
-                else apply_privacy_marks(cropped,selected.marks,origin,scale_x,scale_y);
-                if(!snapshot.annotate_hdr && snapshot.hdr_format==HdrFormat::UltraJpeg && !selected.marks.empty()) {
-                    hdr_base=converted;apply_privacy_marks(hdr_base,selected.marks,origin,scale_x,scale_y);
-                }
-            }
-            annotate(converted,selected.marks,origin,scale_x,scale_y);
-            result=process_output(snapshot,cropped,converted,{},selected.action==SelectionAction::Copy,
-                                  hdr_base.bgra.empty()?nullptr:&hdr_base);
+            result=process_selection(window,snapshot,selected,margin,std::move(cropped),std::move(converted));
         }
         catch(const std::exception& error) {result={};result.status=L"Screenshot failed";result.details=widen(error.what());}
         PostMessageW(window,done_message,0,0);
@@ -172,13 +191,19 @@ void App::finish_work() {
     if(!result.clipboard.bgra.empty()) {
         try {
             const bool hdr_only=result.clipboard_mode==ClipboardMode::HdrFile;
-            if(copy_image(window,result.clipboard,result.clipboard_hdr,hdr_only)) {
+            auto added=ClipboardAppend::Failed;
+            if(!result.sdr_copied) {
+                if(copy_image(window,result.clipboard,result.clipboard_hdr,hdr_only)) added=ClipboardAppend::Added;
+            } else if(result.clipboard_mode==ClipboardMode::Both) added=append_clipboard_file(window,result.clipboard_hdr);
+            if(added==ClipboardAppend::Added) {
                 result.status=hdr_only?L"Copied HDR file to clipboard":L"Copied SDR image and HDR file to clipboard";
                 result.details+=hdr_only?L"\n\nThe saved HDR file is available for pasting.":
                     L"\n\nThe saved HDR file and SDR image are both available. The receiving app chooses what to paste.";
             } else {
                 result.status=L"Copied SDR image to clipboard";
-                if(result.clipboard_mode!=ClipboardMode::SdrImage)
+                if(added==ClipboardAppend::Replaced)
+                    result.details+=L"\n\nSomething else was copied before the HDR file was ready, so the clipboard was left alone.";
+                else if(result.clipboard_mode!=ClipboardMode::SdrImage)
                     result.details+=L"\n\nThe HDR file could not be added to the clipboard. The SDR image was copied.";
             }
         }
