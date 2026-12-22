@@ -192,15 +192,19 @@ void App::create_controls() {
     menu_window=CreateWindowExW(WS_EX_TOOLWINDOW,L"STATIC",L"",WS_POPUP,0,0,0,0,
                                nullptr,nullptr,GetModuleHandleW(nullptr),nullptr);
     if (!menu_window) throw std::runtime_error("Cannot create tray menu owner.");
-    NOTIFYICONDATAW icon{};icon.cbSize=sizeof(icon);icon.hWnd=window;icon.uID=tray_id;
-    icon.uFlags=NIF_ICON|NIF_MESSAGE|NIF_TIP;icon.uCallbackMessage=tray_message;
-    icon.hIcon=LoadIconW(GetModuleHandleW(nullptr),MAKEINTRESOURCEW(1));
-    wcscpy_s(icon.szTip,L"LumenShot");
-    tray_added=Shell_NotifyIconW(NIM_ADD,&icon)!=FALSE;
+    add_tray_icon();
     warmup.start([]{try{warm_capture();}catch(...){}});
     controls_ready=true;
     try { register_hotkey();set_status(L"Ready. Press "+hotkey_label(settings)+L" to select an area."); }
     catch (const std::exception& error) { set_status(widen(error.what())); }
+}
+
+void App::add_tray_icon() {
+    NOTIFYICONDATAW icon{};icon.cbSize=sizeof(icon);icon.hWnd=window;icon.uID=tray_id;
+    icon.uFlags=NIF_ICON|NIF_MESSAGE|NIF_TIP;icon.uCallbackMessage=tray_message;
+    icon.hIcon=LoadIconW(GetModuleHandleW(nullptr),MAKEINTRESOURCEW(1));
+    wcscpy_s(icon.szTip,L"LumenShot");
+    if(Shell_NotifyIconW(NIM_ADD,&icon)) tray_added=true;
 }
 
 void App::show_page(int page) {
@@ -453,6 +457,9 @@ LRESULT CALLBACK window_proc(HWND window,UINT message,WPARAM wp,LPARAM lp) {
         app->window=window;SetWindowLongPtrW(window,GWLP_USERDATA,reinterpret_cast<LONG_PTR>(app));
     }
     if (!app) return DefWindowProcW(window,message,wp,lp);
+    // Explorer drops every tray icon when it restarts.
+    static const UINT taskbar_created=RegisterWindowMessageW(L"TaskbarCreated");
+    if(message==taskbar_created && taskbar_created) {app->add_tray_icon();return 0;}
     try {
         switch (message) {
         case WM_CREATE: app->create_controls();return 0;

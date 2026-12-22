@@ -282,6 +282,12 @@ int wmain() try {
     require(!settings_activated,"Opening tray menu activated settings");
     require(IsWindowVisible(settings),"Tray menu hid open settings");
     require(GetForegroundWindow()!=settings,"Dismissing tray menu activated settings");
+    NOTIFYICONDATAW icon{};icon.cbSize=sizeof(icon);icon.hWnd=settings;icon.uID=tray_id;
+    if(app.tray_added) {
+        require(Shell_NotifyIconW(NIM_DELETE,&icon)!=FALSE,"Cannot remove owned tray icon");app.tray_added=false;
+        SendMessageW(settings,RegisterWindowMessageW(L"TaskbarCreated"),0,0);
+        require(app.tray_added && Shell_NotifyIconW(NIM_MODIFY,&icon)!=FALSE,"Tray icon did not return after a taskbar restart");
+    }
     SendMessageW(settings,WM_CLOSE,0,0);
     require(!IsWindowVisible(settings),"Closing settings must hide it to the tray");
     std::cout<<checks<<" app controls checks passed. No desktop capture, clipboard, game, or launcher was used.\n";

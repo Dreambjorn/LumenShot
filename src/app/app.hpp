@@ -52,6 +52,7 @@ struct App {
     void register_hotkey();
     void retry_hotkey();
     void create_controls();
+    void add_tray_icon();
     void show_page(int page);
     void update_hdr_choice();
     void update_option_tooltip(HWND list,int control,POINT point);
